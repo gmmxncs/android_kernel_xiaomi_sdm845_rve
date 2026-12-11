@@ -243,6 +243,27 @@ jobs:
                   "\t\tseq_printf(m, \"inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 \",\n"
               )
               edit("fs/notify/fdinfo.c", [(anchor, block)])
+
+          # ---- Adapt 2-arg vfs_getattr() calls (stock 4.9) to this tree's 4-arg signature ----
+          import re, glob
+          hdr = open("include/linux/fs.h").read()
+          if re.search(r"int vfs_getattr\(const struct path \*,\s*struct kstat \*,\s*u32,\s*unsigned int\)", hdr):
+              pat = re.compile(r"vfs_getattr\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*\)")
+              for path in ["fs/susfs.c"] + sorted(glob.glob("fs/overlayfs/*.c")):
+                  try:
+                      s = open(path).read()
+                  except IOError:
+                      continue
+                  if path.endswith("overlayfs/inode.c") and "u32 request_mask" in s:
+                      tail = "request_mask, flags"
+                  else:
+                      tail = "STATX_BASIC_STATS, 0"
+                  new, n = pat.subn(lambda m: "vfs_getattr(%s, %s, %s)" % (m.group(1), m.group(2), tail), s)
+                  if n:
+                      open(path, "w").write(new)
+                      print("vfs_getattr: fixed %d call(s) in %s (-> %s)" % (n, path, tail))
+          else:
+              print("vfs_getattr has the stock 2-arg signature here, nothing to adapt")
           PYEOF
 
           # Any reject other than the 4 we ported is a real problem
