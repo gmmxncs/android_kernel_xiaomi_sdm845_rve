@@ -53,12 +53,6 @@ jobs:
           git -C kernel submodule status
           ls kernel/drivers/kernelsu/
 
-      - name: Check KSU manual hooks
-        run: |
-          cd kernel
-          grep -rn "ksu_handle_" fs/exec.c fs/open.c fs/read_write.c fs/stat.c drivers/input/input.c 2>&1 | head -20
-          grep -n "CONFIG_KPROBES" arch/arm64/configs/vendor/xiaomi/beryllium_defconfig || echo "no KPROBES in defconfig"
-          
       - name: Check defconfig exists
         run: |
           cd kernel/arch/arm64/configs
@@ -69,6 +63,27 @@ jobs:
             ls vendor/xiaomi 2>/dev/null || true
             exit 1
           fi
+
+      - name: Check KSU manual hooks
+        run: |
+          cd kernel
+          grep -rn "ksu_handle_" fs/exec.c fs/open.c fs/read_write.c fs/stat.c drivers/input/input.c 2>&1 | head -20 || true
+          grep -n "CONFIG_KPROBES" arch/arm64/configs/${{ inputs.defconfig }} || echo "no KPROBES in defconfig"
+
+      - name: Apply SUSFS patches
+        run: |
+          git clone --depth=1 -b kernel-4.9 https://gitlab.com/simonpunk/susfs4ksu.git susfs
+          cd kernel
+
+          cp ../susfs/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch KernelSU-Next/
+          cp ../susfs/kernel_patches/50_add_susfs_in_kernel-4.9.patch .
+          cp ../susfs/kernel_patches/fs/* fs/
+          cp ../susfs/kernel_patches/include/linux/* include/linux/
+
+          (cd KernelSU-Next && patch -p1 --no-backup-if-mismatch < 10_enable_susfs_for_ksu.patch) \
+            || { echo "::error::KSU patch failed"; find . -name '*.rej'; exit 1; }
+          patch -p1 --no-backup-if-mismatch < 50_add_susfs_in_kernel-4.9.patch \
+            || { echo "::error::Kernel patch failed"; find . -name '*.rej'; exit 1; }
 
       - name: Clone Clang toolchain
         run: git clone --depth=1 https://github.com/kdrag0n/proton-clang clang
@@ -91,7 +106,7 @@ jobs:
           export CCACHE_DIR=$HOME/.ccache
           ccache -M 5G
 
-                    MAKE_ARGS=(
+          MAKE_ARGS=(
             O=out
             ARCH=arm64
             CC="ccache clang"
@@ -105,12 +120,21 @@ jobs:
           )
 
           make "${MAKE_ARGS[@]}" "${{ inputs.defconfig }}"
-         
-          # Disable the 32-bit compat vDSO (needs a working ARM32 linker)
-          scripts/config --file out/.config -d COMPAT_VDSO
+
+          # SUSFS options (SUS_SU off: non-GKI uses manual hooks)
+          # Disable 32-bit compat vDSO (needs an ARM32 linker)
+          scripts/config --file out/.config \
+            -e KSU_SUSFS \
+            -e KSU_SUSFS_SUS_MOUNT \
+            -e KSU_SUSFS_SUS_KSTAT \
+            -e KSU_SUSFS_TRY_UMOUNT \
+            -e KSU_SUSFS_SPOOF_UNAME \
+            -e KSU_SUSFS_OPEN_REDIRECT \
+            -d KSU_SUSFS_SUS_SU \
+            -d COMPAT_VDSO
           make "${MAKE_ARGS[@]}" olddefconfig
-          grep -E "COMPAT_VDSO" out/.config || true
-          
+          grep -E "KSU_SUSFS|COMPAT_VDSO" out/.config || true
+
           DTS_MK=arch/arm64/boot/dts/qcom/Makefile
           for attempt in 1 2 3 4 5 6 7 8; do
             echo "=== Build attempt $attempt ==="
@@ -162,3 +186,6 @@ jobs:
       - name: Upload log on failure
         if: failure()
         uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: kernel/build.log
