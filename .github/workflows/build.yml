@@ -107,8 +107,8 @@ jobs:
           grep -rn "ksu_handle_" fs/exec.c fs/open.c fs/read_write.c fs/stat.c drivers/input/input.c 2>&1 | head -20 || true
           ls fs/susfs.c include/linux/susfs*.h 2>&1 || true
 
-      - name: Apply SUSFS kernel patch
-        run: |
+            - name: Apply SUSFS kernel patch
+       run: |
           cd kernel
           if [ -f fs/susfs.c ]; then
             echo "fs/susfs.c already exists, skipping kernel patch"
@@ -118,9 +118,21 @@ jobs:
           cp ../susfs/kernel_patches/50_add_susfs_in_kernel-4.9.patch .
           cp ../susfs/kernel_patches/fs/* fs/
           cp ../susfs/kernel_patches/include/linux/* include/linux/
-          patch -p1 --no-backup-if-mismatch < 50_add_susfs_in_kernel-4.9.patch \
-            || { echo "::error::Kernel SUSFS patch failed. Reject files:"; find . -name '*.rej'; exit 1; }
 
+          patch -p1 --no-backup-if-mismatch < 50_add_susfs_in_kernel-4.9.patch || {
+            echo "::error::Kernel SUSFS patch has rejects. Contents:"
+            for f in $(find . -name '*.rej'); do
+              echo "=================== $f"
+              cat "$f"
+              echo "----- current file head/context:"
+              src="${f%.rej}"
+              head -n 40 "$src"
+            done
+            echo "=================== fs/notify/fdinfo.c lines 85-125"
+            sed -n '85,125p' fs/notify/fdinfo.c
+            exit 1
+          }
+          
       - name: Clone Clang toolchain
         run: git clone --depth=1 https://github.com/kdrag0n/proton-clang clang
 
