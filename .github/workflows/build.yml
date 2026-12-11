@@ -88,7 +88,6 @@ jobs:
             exit 1
           fi
 
-          # Full clone (no --depth): KernelSU computes its version from git history
           rm -rf KernelSU-Next drivers/kernelsu
           git clone -b "$BR" "$URL" KernelSU-Next
           ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
@@ -101,14 +100,8 @@ jobs:
           grep -E '^config KSU_SUSFS' KernelSU-Next/kernel/Kconfig \
             || echo "::warning::No KSU_SUSFS options found in this branch"
 
-      - name: Info - hooks and SUSFS files in kernel
+      - name: Apply SUSFS kernel patch
         run: |
-          cd kernel
-          grep -rn "ksu_handle_" fs/exec.c fs/open.c fs/read_write.c fs/stat.c drivers/input/input.c 2>&1 | head -20 || true
-          ls fs/susfs.c include/linux/susfs*.h 2>&1 || true
-
-            - name: Apply SUSFS kernel patch
-       run: |
           cd kernel
           if [ -f fs/susfs.c ]; then
             echo "fs/susfs.c already exists, skipping kernel patch"
@@ -132,7 +125,7 @@ jobs:
             sed -n '85,125p' fs/notify/fdinfo.c
             exit 1
           }
-          
+
       - name: Clone Clang toolchain
         run: git clone --depth=1 https://github.com/kdrag0n/proton-clang clang
 
@@ -169,11 +162,8 @@ jobs:
 
           make "${MAKE_ARGS[@]}" "${{ inputs.defconfig }}"
 
-          # Disable the 32-bit compat vDSO (needs a working ARM32 linker)
           scripts/config --file out/.config -d COMPAT_VDSO
 
-          # Enable every SUSFS option this KSU defines,
-          # except SUS_SU (kprobe-based) and ENABLE_LOG
           SYMS=$(grep -oE '^config KSU_SUSFS[A-Z0-9_]*' KernelSU-Next/kernel/Kconfig \
                  | awk '{print $2}' | grep -vE '^KSU_SUSFS_(SUS_SU|ENABLE_LOG)$' || true)
           for s in $SYMS; do
