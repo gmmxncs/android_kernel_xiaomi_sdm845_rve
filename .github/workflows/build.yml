@@ -53,6 +53,12 @@ jobs:
           git -C kernel submodule status
           ls kernel/drivers/kernelsu/
 
+      - name: Check KSU manual hooks
+        run: |
+          cd kernel
+          grep -rn "ksu_handle_" fs/exec.c fs/open.c fs/read_write.c fs/stat.c drivers/input/input.c 2>&1 | head -20
+          grep -n "CONFIG_KPROBES" arch/arm64/configs/vendor/xiaomi/beryllium_defconfig || echo "no KPROBES in defconfig"
+          
       - name: Check defconfig exists
         run: |
           cd kernel/arch/arm64/configs
