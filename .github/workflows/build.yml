@@ -112,23 +112,159 @@ jobs:
           cp ../susfs/kernel_patches/fs/* fs/
           cp ../susfs/kernel_patches/include/linux/* include/linux/
 
-          patch -p1 --no-backup-if-mismatch < 50_add_susfs_in_kernel-4.9.patch || {
-            OUT="$GITHUB_WORKSPACE/susfs-rejects.txt"
-            {
-              for f in $(find . -name '*.rej'); do
-                echo "=================== REJECT: $f"
-                cat "$f"
-                echo
-                echo "=================== CURRENT FILE HEAD: ${f%.rej}"
-                head -n 40 "${f%.rej}"
-                echo
-              done
-              echo "=================== fs/notify/fdinfo.c lines 85-125"
-              sed -n '85,125p' fs/notify/fdinfo.c
-            } > "$OUT"
-            echo "::error::SUSFS kernel patch has rejects. Download artifact 'build-log' -> susfs-rejects.txt"
+          # Apply; a few hunks are known not to fit this tree (ported below)
+          patch -p1 --no-backup-if-mismatch < 50_add_susfs_in_kernel-4.9.patch 2>&1 | tee ../patch.log || true
+          if grep -qE "can't find file|Skipping patch|No file to patch" ../patch.log; then
+            echo "::error::SUSFS patch could not find some files"
             exit 1
-          }
+          fi
+
+          # Port the 4 known-rejected hunks by hand
+          python3 - << 'PYEOF'
+          import sys
+
+          def edit(path, pairs):
+              s = open(path).read()
+              for anchor, new in pairs:
+                  n = s.count(anchor)
+                  if n != 1:
+                      print("::error::%s: anchor found %d times: %r" % (path, n, anchor))
+                      sys.exit(1)
+                  s = s.replace(anchor, new)
+              open(path, "w").write(s)
+              print("ported hunks into", path)
+
+          def already(path, marker):
+              return marker in open(path).read()
+
+          # ---- fs/stat.c ----
+          if already("fs/stat.c", "susfs_sus_ino_for_generic_fillattr"):
+              print("fs/stat.c already patched")
+          else:
+              edit("fs/stat.c", [
+                  ("#include <linux/pagemap.h>\n",
+                   "#include <linux/pagemap.h>\n"
+                   "#if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MOUNT)\n"
+                   "#include <linux/susfs_def.h>\n"
+                   "#endif\n"),
+                  ("#include <asm/unistd.h>\n",
+                   "#include <asm/unistd.h>\n"
+                   "\n"
+                   "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+                   "extern void susfs_sus_ino_for_generic_fillattr(unsigned long ino, struct kstat *stat);\n"
+                   "#endif\n"),
+                  ("void generic_fillattr(struct inode *inode, struct kstat *stat)\n{\n",
+                   "void generic_fillattr(struct inode *inode, struct kstat *stat)\n{\n"
+                   "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+                   "\tif (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) &&\n"
+                   "\t\t\tunlikely(inode->i_state & INODE_STATE_SUS_KSTAT)) {\n"
+                   "\t\tsusfs_sus_ino_for_generic_fillattr(inode->i_ino, stat);\n"
+                   "\t\tstat->mode = inode->i_mode;\n"
+                   "\t\tstat->rdev = inode->i_rdev;\n"
+                   "\t\tstat->uid = inode->i_uid;\n"
+                   "\t\tstat->gid = inode->i_gid;\n"
+                   "\t\treturn;\n"
+                   "\t}\n"
+                   "#endif\n"),
+              ])
+
+          # ---- fs/proc/task_mmu.c ----
+          if already("fs/proc/task_mmu.c", "linux/susfs_def.h"):
+              print("fs/proc/task_mmu.c already patched")
+          else:
+              edit("fs/proc/task_mmu.c", [
+                  ("#include <linux/mm_inline.h>\n",
+                   "#include <linux/mm_inline.h>\n"
+                   "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+                   "#include <linux/susfs_def.h>\n"
+                   "#endif\n"),
+              ])
+
+          # ---- fs/proc/cmdline.c ----
+          if already("fs/proc/cmdline.c", "susfs_spoof_cmdline_or_bootconfig"):
+              print("fs/proc/cmdline.c already patched")
+          else:
+              edit("fs/proc/cmdline.c", [
+                  ("#include <linux/seq_file.h>\n",
+                   "#include <linux/seq_file.h>\n"
+                   "\n"
+                   "#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+                   "extern int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);\n"
+                   "#endif\n"),
+                  ("static int cmdline_proc_show(struct seq_file *m, void *v)\n{\n",
+                   "static int cmdline_proc_show(struct seq_file *m, void *v)\n{\n"
+                   "#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+                   "\tif (!susfs_spoof_cmdline_or_bootconfig(m)) {\n"
+                   "\t\tseq_putc(m, '\\n');\n"
+                   "\t\treturn 0;\n"
+                   "\t}\n"
+                   "#endif\n"),
+              ])
+
+          # ---- fs/notify/fdinfo.c (hunk #4, adapted to this tree's inotify_fdinfo) ----
+          if already("fs/notify/fdinfo.c", "out_seq_printf"):
+              print("fs/notify/fdinfo.c already patched")
+          else:
+              anchor = ("\tif (inode) {\n"
+                        "\t\tseq_printf(m, \"inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 \",\n")
+              block = (
+                  "\tif (inode) {\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                  "\t\tif (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) &&\n"
+                  "\t\t\t\tunlikely(inode->i_state & INODE_STATE_SUS_KSTAT)) {\n"
+                  "\t\t\tstruct path path;\n"
+                  "\t\t\tchar *pathname = kmalloc(PAGE_SIZE, GFP_KERNEL);\n"
+                  "\t\t\tchar *dpath;\n"
+                  "\t\t\tif (!pathname) {\n"
+                  "\t\t\t\tgoto out_seq_printf;\n"
+                  "\t\t\t}\n"
+                  "\t\t\tdpath = d_path(&file->f_path, pathname, PAGE_SIZE);\n"
+                  "\t\t\tif (IS_ERR_OR_NULL(dpath)) {\n"
+                  "\t\t\t\tgoto out_free_pathname;\n"
+                  "\t\t\t}\n"
+                  "\t\t\tif (kern_path(dpath, 0, &path)) {\n"
+                  "\t\t\t\tgoto out_free_pathname;\n"
+                  "\t\t\t}\n"
+                  "\t\t\tseq_printf(m, \"inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 \",\n"
+                  "\t\t\t\t   inode_mark->wd, path.dentry->d_inode->i_ino, path.dentry->d_inode->i_sb->s_dev,\n"
+                  "\t\t\t\t   inotify_mark_user_mask(mark));\n"
+                  "\t\t\tshow_mark_fhandle(m, path.dentry->d_inode);\n"
+                  "\t\t\tseq_putc(m, '\\n');\n"
+                  "\t\t\tiput(inode);\n"
+                  "\t\t\tpath_put(&path);\n"
+                  "\t\t\tkfree(pathname);\n"
+                  "\t\t\treturn;\n"
+                  "out_free_pathname:\n"
+                  "\t\t\tkfree(pathname);\n"
+                  "\t\t}\n"
+                  "out_seq_printf:\n"
+                  "\t\t;\n"
+                  "#endif\n"
+                  "\t\tseq_printf(m, \"inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 \",\n"
+              )
+              edit("fs/notify/fdinfo.c", [(anchor, block)])
+          PYEOF
+
+          # Any reject other than the 4 we ported is a real problem
+          EXPECTED=" ./fs/notify/fdinfo.c.rej ./fs/proc/cmdline.c.rej ./fs/proc/task_mmu.c.rej ./fs/stat.c.rej "
+          UNEXPECTED=""
+          for f in $(find . -name '*.rej'); do
+            case "$EXPECTED" in *" $f "*) ;; *) UNEXPECTED="$UNEXPECTED $f" ;; esac
+          done
+          if [ -n "$UNEXPECTED" ]; then
+            OUT="$GITHUB_WORKSPACE/susfs-rejects.txt"
+            for f in $UNEXPECTED; do
+              echo "=================== REJECT: $f" >> "$OUT"
+              cat "$f" >> "$OUT"
+              echo "=================== CURRENT FILE HEAD: ${f%.rej}" >> "$OUT"
+              head -n 40 "${f%.rej}" >> "$OUT"
+            done
+            echo "::error::Unexpected SUSFS rejects:$UNEXPECTED (see artifact susfs-rejects.txt)"
+            exit 1
+          fi
+          find . -name '*.rej' -delete
+          find . -name '*.orig' -delete
+          echo "SUSFS kernel patch applied (4 hunks ported manually)"
 
       - name: Clone Clang toolchain
         run: git clone --depth=1 https://github.com/kdrag0n/proton-clang clang
