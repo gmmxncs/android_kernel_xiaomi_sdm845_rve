@@ -12,9 +12,9 @@ on:
         required: false
         default: "ksu"
       defconfig:
-        description: "Defconfig name (from arch/arm64/configs)"
+        description: "Defconfig path (relative to arch/arm64/configs)"
         required: true
-        default: "sdm845-perf_defconfig"
+        default: "vendor/xiaomi/beryllium_defconfig"
 
 jobs:
   build:
@@ -36,6 +36,11 @@ jobs:
             python3 lz4 xz-utils zstd device-tree-compiler \
             gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
+      - name: Set output name
+        run: |
+          NAME=$(basename "${{ inputs.defconfig }}" _defconfig)
+          echo "OUT_NAME=$NAME" >> "$GITHUB_ENV"
+
       - name: Clone kernel source
         run: |
           if [ -n "${{ inputs.kernel_branch }}" ]; then
@@ -55,6 +60,7 @@ jobs:
             echo "::error::${{ inputs.defconfig }} not found. Available defconfigs:"
             ls
             ls vendor 2>/dev/null || true
+            ls vendor/xiaomi 2>/dev/null || true
             exit 1
           fi
 
@@ -68,16 +74,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.ccache
-          key: ccache-${{ inputs.defconfig }}-${{ github.run_id }}
-          restore-keys: ccache-${{ inputs.defconfig }}-
+          key: ccache-${{ env.OUT_NAME }}-${{ github.run_id }}
+          restore-keys: ccache-${{ env.OUT_NAME }}-
 
-      - name: Drop unneeded QVR device trees
-        run: |
-          cd kernel/arch/arm64/boot/dts/qcom
-          sed -i '/qvr/d' Makefile
-          echo "remaining qvr entries:"; grep -c qvr Makefile || true
-          echo "beryllium entries:"; grep -i beryllium Makefile || true
-          
       - name: Build kernel
         working-directory: kernel
         run: |
@@ -101,11 +100,33 @@ jobs:
           )
 
           make "${MAKE_ARGS[@]}" "${{ inputs.defconfig }}"
-          make -j"$(nproc)" "${MAKE_ARGS[@]}" 2>&1 | tee build.log || {
-            echo "::error::Kernel build failed. Last error lines:"
-            grep -nE "error:|Error [0-9]|\*\*\*" build.log | tail -n 30
-            exit 1
-          }
+
+          DTS_MK=arch/arm64/boot/dts/qcom/Makefile
+          for attempt in 1 2 3 4 5 6 7 8; do
+            echo "=== Build attempt $attempt ==="
+            if make -k -j"$(nproc)" "${MAKE_ARGS[@]}" 2>&1 | tee build.log; then
+              echo "Build OK"
+              exit 0
+            fi
+
+            BAD=$(grep -E 'Makefile\.lib.*\.dtb\] Error' build.log \
+                  | grep -oE '[A-Za-z0-9_.+-]+\.dtb' | sort -u)
+
+            if [ -z "$BAD" ]; then
+              echo "::error::Failure is not a DTB problem. Error context:"
+              grep -n -i -m1 -B15 "\*\*\*" build.log
+              exit 1
+            fi
+
+            echo "Removing broken DTBs from $DTS_MK:"
+            for d in $BAD; do
+              echo "  $d"
+              sed -i "/$d/d" "$DTS_MK"
+            done
+          done
+
+          echo "::error::Still failing after all attempts"
+          exit 1
 
       - name: Package with AnyKernel3
         run: |
@@ -118,12 +139,12 @@ jobs:
 
           cd AnyKernel3
           rm -rf .git .github README.md
-          zip -r9 ../Kernel-${{ inputs.defconfig }}-$(date +%Y%m%d).zip . -x '*.zip'
+          zip -r9 ../Kernel-${OUT_NAME}-$(date +%Y%m%d).zip . -x '*.zip'
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-${{ inputs.defconfig }}
+          name: kernel-${{ env.OUT_NAME }}
           path: |
             Kernel-*.zip
             kernel/build.log
@@ -131,6 +152,3 @@ jobs:
       - name: Upload log on failure
         if: failure()
         uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: kernel/build.log
