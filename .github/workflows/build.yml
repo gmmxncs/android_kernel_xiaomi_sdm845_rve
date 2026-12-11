@@ -1,0 +1,121 @@
+name: Build Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Kernel source repo"
+        required: true
+        default: "https://github.com/gmmxncs/android_kernel_xiaomi_sdm845_rve"
+      kernel_branch:
+        description: "Branch (leave empty for the repo's default branch)"
+        required: false
+        default: ""
+      defconfig:
+        description: "Defconfig name (from arch/arm64/configs)"
+        required: true
+        default: "sdm845-perf_defconfig"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev libncurses-dev \
+            build-essential ccache zip unzip git curl cpio \
+            python3 lz4 xz-utils zstd device-tree-compiler \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Clone kernel source
+        run: |
+          if [ -n "${{ inputs.kernel_branch }}" ]; then
+            git clone --depth=1 -b "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" kernel
+          else
+            git clone --depth=1 "${{ inputs.kernel_repo }}" kernel
+          fi
+          git -C kernel branch --show-current
+
+      - name: Check defconfig exists
+        run: |
+          cd kernel/arch/arm64/configs
+          if [ ! -f "${{ inputs.defconfig }}" ]; then
+            echo "::error::${{ inputs.defconfig }} not found. Available defconfigs:"
+            ls
+            ls vendor 2>/dev/null || true
+            exit 1
+          fi
+
+      - name: Clone Clang toolchain
+        run: git clone --depth=1 https://github.com/kdrag0n/proton-clang clang
+
+      - name: Clone AnyKernel3
+        run: git clone --depth=1 https://github.com/osm0sis/AnyKernel3 AnyKernel3
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ inputs.defconfig }}-${{ github.run_id }}
+          restore-keys: ccache-${{ inputs.defconfig }}-
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export CCACHE_DIR=$HOME/.ccache
+          ccache -M 5G
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            CC="ccache clang"
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+          )
+
+          make "${MAKE_ARGS[@]}" "${{ inputs.defconfig }}"
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" 2>&1 | tee build.log
+
+      - name: Package with AnyKernel3
+        run: |
+          BOOT=kernel/out/arch/arm64/boot
+          if   [ -f "$BOOT/Image.gz-dtb" ]; then cp "$BOOT/Image.gz-dtb" AnyKernel3/
+          elif [ -f "$BOOT/Image.gz" ];     then cp "$BOOT/Image.gz" AnyKernel3/
+          else cp "$BOOT/Image" AnyKernel3/; fi
+
+          find kernel/out/arch/arm64/boot/dts -name "*.dtb" -exec cp {} AnyKernel3/ \; 2>/dev/null || true
+
+          cd AnyKernel3
+          rm -rf .git .github README.md
+          zip -r9 ../Kernel-${{ inputs.defconfig }}-$(date +%Y%m%d).zip . -x '*.zip'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ inputs.defconfig }}
+          path: |
+            Kernel-*.zip
+            kernel/build.log
+
+      - name: Upload log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: kernel/build.log
