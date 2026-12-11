@@ -45,6 +45,18 @@ jobs:
           fi
           git -C kernel branch --show-current
 
+      - name: Set up KernelSU-Next
+        run: |
+          cd kernel
+          if [ ! -f drivers/kernelsu/Kconfig ]; then
+            echo "drivers/kernelsu is empty, fetching KernelSU-Next"
+            rm -rf drivers/kernelsu
+            git clone https://github.com/gmmxncs/KernelSU-Next KernelSU-Next
+            ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+          fi
+          ls -la drivers/kernelsu
+          ls drivers/kernelsu/
+
       - name: Check defconfig exists
         run: |
           cd kernel/arch/arm64/configs
