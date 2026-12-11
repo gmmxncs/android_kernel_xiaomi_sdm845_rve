@@ -16,16 +16,16 @@ on:
         required: true
         default: "vendor/xiaomi/beryllium_defconfig"
       ksu_repo:
-        description: "KernelSU-Next repo (owner/name)"
-        required: true
-        default: "KernelSU-Next/KernelSU-Next"
+        description: "KernelSU-Next repo to swap in (owner/name)"
+        required: false
+        default: "Rve27/KernelSU-Next"
       ksu_branch:
-        description: "SUSFS-ready KernelSU-Next branch"
-        required: true
-        default: "legacy_susfs"
+        description: "KernelSU-Next branch (empty = keep the kernel's pinned submodule)"
+        required: false
+        default: "v1.0.9-susfs"
       susfs_ref:
-        description: "susfs4ksu branch/tag for the kernel patch"
-        required: true
+        description: "susfs4ksu branch/tag for the kernel patch (empty = skip kernel patch)"
+        required: false
         default: "kernel-4.9"
 
 jobs:
@@ -63,11 +63,12 @@ jobs:
       - name: Clone kernel source
         run: |
           if [ -n "$KERNEL_BRANCH" ]; then
-            git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
+            git clone --depth=1 --recurse-submodules -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
           else
-            git clone --depth=1 "$KERNEL_REPO" kernel
+            git clone --depth=1 --recurse-submodules "$KERNEL_REPO" kernel
           fi
           git -C kernel branch --show-current
+          git -C kernel submodule status
 
       - name: Check defconfig exists
         run: |
@@ -80,41 +81,67 @@ jobs:
             exit 1
           fi
 
-      - name: Set up SUSFS-ready KernelSU-Next
+      - name: Info - dev kernel branches
+        run: |
+          for r in Rve27/android_kernel_xiaomi_sdm845 gmmxncs/android_kernel_xiaomi_sdm845_rve; do
+            echo "== branches of $r"
+            git ls-remote --heads "https://github.com/$r" 2>&1 | sed 's|.*refs/heads/||' || true
+          done
+
+      - name: Set up KernelSU-Next + SUSFS
         run: |
           cd kernel
           URL="https://github.com/$KSU_REPO"
 
-          if ! git ls-remote --exit-code --heads "$URL" "$KSU_BRANCH" >/dev/null; then
-            echo "::error::Branch '$KSU_BRANCH' not found in $KSU_REPO. SUSFS/legacy branches that do exist:"
-            git ls-remote --heads "$URL" | sed 's|.*refs/heads/||' | grep -iE "susfs|legacy" || true
-            exit 1
+          if [ -n "$KSU_BRANCH" ]; then
+            if ! git ls-remote --exit-code --heads "$URL" "$KSU_BRANCH" >/dev/null; then
+              echo "::error::Branch '$KSU_BRANCH' not found in $KSU_REPO. Available branches:"
+              git ls-remote --heads "$URL" | sed 's|.*refs/heads/||'
+              exit 1
+            fi
+            rm -rf KernelSU-Next drivers/kernelsu
+            git clone --depth=50 -b "$KSU_BRANCH" "$URL" KernelSU-Next
+            ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
           fi
 
-          # Replace whatever the tree had with the chosen branch
-          rm -rf KernelSU-Next drivers/kernelsu
-          git clone --depth=1 -b "$KSU_BRANCH" "$URL" KernelSU-Next
-          ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
-
-          git -C KernelSU-Next log -1 --oneline
+          echo "== KernelSU-Next commit:"
+          git -C KernelSU-Next log -5 --oneline
           ls drivers/kernelsu/
-          test -f drivers/kernelsu/Kconfig || { echo "::error::Kconfig missing in drivers/kernelsu"; exit 1; }
+          test -f drivers/kernelsu/Kconfig || { echo "::error::drivers/kernelsu/Kconfig missing"; exit 1; }
+          grep -n kernelsu drivers/Makefile drivers/Kconfig || echo "::warning::no kernelsu entry in drivers/Makefile or Kconfig"
 
-          # Make sure the kernel's drivers/ Kconfig and Makefile reference KernelSU
-          grep -n kernelsu drivers/Makefile drivers/Kconfig || echo "::warning::drivers/Makefile or Kconfig has no kernelsu entry"
+          echo "== SUSFS options in this KSU:"
+          grep -E '^config KSU_SUSFS' KernelSU-Next/kernel/Kconfig || true
 
-          echo "== SUSFS options in this KSU branch:"
-          grep -E '^config KSU_SUSFS' KernelSU-Next/kernel/Kconfig || echo "::warning::No KSU_SUSFS options found in this branch"
+          # Add SUSFS to KernelSU-Next only if this version lacks it
+          if ! grep -q "KSU_SUSFS" KernelSU-Next/kernel/Kconfig; then
+            echo "KSU has no SUSFS, applying KSU-side patch"
+            git clone --depth=1 -b "${SUSFS_REF:-kernel-4.9}" https://gitlab.com/simonpunk/susfs4ksu.git ../susfs-ksu
+            cp ../susfs-ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch KernelSU-Next/
+            cd KernelSU-Next
+            patch -p1 --no-backup-if-mismatch < 10_enable_susfs_for_ksu.patch || {
+              echo "::error::KSU patch has rejects. Contents:"
+              for f in $(find . -name '*.rej'); do echo "=== $f"; cat "$f"; done
+              exit 1
+            }
+          fi
 
       - name: Info - manual hooks in kernel
         run: |
           cd kernel
           grep -rn "ksu_handle_" fs/exec.c fs/open.c fs/read_write.c fs/stat.c drivers/input/input.c 2>&1 | head -20 || true
+          ls fs/susfs.c include/linux/susfs*.h 2>&1 || true
 
       - name: Apply SUSFS kernel patch
         run: |
-          git clone --depth=1 -b "$SUSFS_REF" https://gitlab.com/simonpunk/susfs4ksu.git susfs
           cd kernel
+          if [ -z "$SUSFS_REF" ]; then
+            echo "susfs_ref empty, skipping kernel patch"; exit 0
+          fi
+          if [ -f fs/susfs.c ]; then
+            echo "fs/susfs.c already exists, skipping kernel patch"; exit 0
+          fi
+          git clone --depth=1 -b "$SUSFS_REF" https://gitlab.com/simonpunk/susfs4ksu.git ../susfs
           cp ../susfs/kernel_patches/50_add_susfs_in_kernel-4.9.patch .
           cp ../susfs/kernel_patches/fs/* fs/
           cp ../susfs/kernel_patches/include/linux/* include/linux/
@@ -160,7 +187,7 @@ jobs:
           # Disable 32-bit compat vDSO (needs an ARM32 linker)
           scripts/config --file out/.config -d COMPAT_VDSO
 
-          # Enable every SUSFS option this KSU branch defines,
+          # Enable every SUSFS option this KSU defines,
           # except SUS_SU (kprobe-based) and ENABLE_LOG
           SYMS=$(grep -oE '^config KSU_SUSFS[A-Z0-9_]*' KernelSU-Next/kernel/Kconfig \
                  | awk '{print $2}' | grep -vE '^KSU_SUSFS_(SUS_SU|ENABLE_LOG)$' || true)
@@ -226,4 +253,3 @@ jobs:
         with:
           name: build-log
           path: kernel/build.log
-          
