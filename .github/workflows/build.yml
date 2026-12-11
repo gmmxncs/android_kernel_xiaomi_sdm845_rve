@@ -71,6 +71,13 @@ jobs:
           key: ccache-${{ inputs.defconfig }}-${{ github.run_id }}
           restore-keys: ccache-${{ inputs.defconfig }}-
 
+      - name: Drop unneeded QVR device trees
+        run: |
+          cd kernel/arch/arm64/boot/dts/qcom
+          sed -i '/qvr/d' Makefile
+          echo "remaining qvr entries:"; grep -c qvr Makefile || true
+          echo "beryllium entries:"; grep -i beryllium Makefile || true
+          
       - name: Build kernel
         working-directory: kernel
         run: |
