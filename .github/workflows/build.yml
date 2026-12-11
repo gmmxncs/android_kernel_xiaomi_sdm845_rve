@@ -99,7 +99,12 @@ jobs:
           )
 
           make "${MAKE_ARGS[@]}" "${{ inputs.defconfig }}"
-
+         
+          # Disable the 32-bit compat vDSO (needs a working ARM32 linker)
+          scripts/config --file out/.config -d COMPAT_VDSO
+          make "${MAKE_ARGS[@]}" olddefconfig
+          grep -E "COMPAT_VDSO" out/.config || true
+          
           DTS_MK=arch/arm64/boot/dts/qcom/Makefile
           for attempt in 1 2 3 4 5 6 7 8; do
             echo "=== Build attempt $attempt ==="
