@@ -113,16 +113,20 @@ jobs:
           cp ../susfs/kernel_patches/include/linux/* include/linux/
 
           patch -p1 --no-backup-if-mismatch < 50_add_susfs_in_kernel-4.9.patch || {
-            echo "::error::Kernel SUSFS patch has rejects. Contents:"
-            for f in $(find . -name '*.rej'); do
-              echo "=================== $f"
-              cat "$f"
-              echo "----- current file head/context:"
-              src="${f%.rej}"
-              head -n 40 "$src"
-            done
-            echo "=================== fs/notify/fdinfo.c lines 85-125"
-            sed -n '85,125p' fs/notify/fdinfo.c
+            OUT="$GITHUB_WORKSPACE/susfs-rejects.txt"
+            {
+              for f in $(find . -name '*.rej'); do
+                echo "=================== REJECT: $f"
+                cat "$f"
+                echo
+                echo "=================== CURRENT FILE HEAD: ${f%.rej}"
+                head -n 40 "${f%.rej}"
+                echo
+              done
+              echo "=================== fs/notify/fdinfo.c lines 85-125"
+              sed -n '85,125p' fs/notify/fdinfo.c
+            } > "$OUT"
+            echo "::error::SUSFS kernel patch has rejects. Download artifact 'build-log' -> susfs-rejects.txt"
             exit 1
           }
 
@@ -227,4 +231,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: kernel/build.log
+          path: |
+            kernel/build.log
+            susfs-rejects.txt
+          if-no-files-found: ignore
