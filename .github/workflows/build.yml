@@ -8,18 +8,37 @@ on:
         required: true
         default: "https://github.com/gmmxncs/android_kernel_xiaomi_sdm845_rve"
       kernel_branch:
-        description: "Branch (leave empty for the repo's default branch)"
+        description: "Kernel branch (empty = repo default)"
         required: false
         default: "ksu"
       defconfig:
         description: "Defconfig path (relative to arch/arm64/configs)"
         required: true
         default: "vendor/xiaomi/beryllium_defconfig"
+      ksu_repo:
+        description: "KernelSU-Next repo (owner/name)"
+        required: true
+        default: "KernelSU-Next/KernelSU-Next"
+      ksu_branch:
+        description: "SUSFS-ready KernelSU-Next branch"
+        required: true
+        default: "legacy_susfs"
+      susfs_ref:
+        description: "susfs4ksu branch/tag for the kernel patch"
+        required: true
+        default: "kernel-4.9"
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
+    env:
+      KERNEL_REPO: ${{ inputs.kernel_repo }}
+      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+      DEFCONFIG: ${{ inputs.defconfig }}
+      KSU_REPO: ${{ inputs.ksu_repo }}
+      KSU_BRANCH: ${{ inputs.ksu_branch }}
+      SUSFS_REF: ${{ inputs.susfs_ref }}
 
     steps:
       - name: Free up disk space
@@ -38,50 +57,67 @@ jobs:
 
       - name: Set output name
         run: |
-          NAME=$(basename "${{ inputs.defconfig }}" _defconfig)
+          NAME=$(basename "$DEFCONFIG" _defconfig)
           echo "OUT_NAME=$NAME" >> "$GITHUB_ENV"
 
       - name: Clone kernel source
         run: |
-          if [ -n "${{ inputs.kernel_branch }}" ]; then
-            git clone --depth=1 --recurse-submodules \
-              -b "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" kernel
+          if [ -n "$KERNEL_BRANCH" ]; then
+            git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
           else
-            git clone --depth=1 --recurse-submodules "${{ inputs.kernel_repo }}" kernel
+            git clone --depth=1 "$KERNEL_REPO" kernel
           fi
           git -C kernel branch --show-current
-          git -C kernel submodule status
-          ls kernel/drivers/kernelsu/
 
       - name: Check defconfig exists
         run: |
           cd kernel/arch/arm64/configs
-          if [ ! -f "${{ inputs.defconfig }}" ]; then
-            echo "::error::${{ inputs.defconfig }} not found. Available defconfigs:"
+          if [ ! -f "$DEFCONFIG" ]; then
+            echo "::error::$DEFCONFIG not found. Available defconfigs:"
             ls
             ls vendor 2>/dev/null || true
             ls vendor/xiaomi 2>/dev/null || true
             exit 1
           fi
 
-      - name: Check KSU manual hooks
+      - name: Set up SUSFS-ready KernelSU-Next
+        run: |
+          cd kernel
+          URL="https://github.com/$KSU_REPO"
+
+          if ! git ls-remote --exit-code --heads "$URL" "$KSU_BRANCH" >/dev/null; then
+            echo "::error::Branch '$KSU_BRANCH' not found in $KSU_REPO. SUSFS/legacy branches that do exist:"
+            git ls-remote --heads "$URL" | sed 's|.*refs/heads/||' | grep -iE "susfs|legacy" || true
+            exit 1
+          fi
+
+          # Replace whatever the tree had with the chosen branch
+          rm -rf KernelSU-Next drivers/kernelsu
+          git clone --depth=1 -b "$KSU_BRANCH" "$URL" KernelSU-Next
+          ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+
+          git -C KernelSU-Next log -1 --oneline
+          ls drivers/kernelsu/
+          test -f drivers/kernelsu/Kconfig || { echo "::error::Kconfig missing in drivers/kernelsu"; exit 1; }
+
+          # Make sure the kernel's drivers/ Kconfig and Makefile reference KernelSU
+          grep -n kernelsu drivers/Makefile drivers/Kconfig || echo "::warning::drivers/Makefile or Kconfig has no kernelsu entry"
+
+          echo "== SUSFS options in this KSU branch:"
+          grep -E '^config KSU_SUSFS' KernelSU-Next/kernel/Kconfig || echo "::warning::No KSU_SUSFS options found in this branch"
+
+      - name: Info - manual hooks in kernel
         run: |
           cd kernel
           grep -rn "ksu_handle_" fs/exec.c fs/open.c fs/read_write.c fs/stat.c drivers/input/input.c 2>&1 | head -20 || true
-          grep -n "CONFIG_KPROBES" arch/arm64/configs/${{ inputs.defconfig }} || echo "no KPROBES in defconfig"
 
-      - name: Apply SUSFS patches
+      - name: Apply SUSFS kernel patch
         run: |
-          git clone --depth=1 -b kernel-4.9 https://gitlab.com/simonpunk/susfs4ksu.git susfs
+          git clone --depth=1 -b "$SUSFS_REF" https://gitlab.com/simonpunk/susfs4ksu.git susfs
           cd kernel
-
-          cp ../susfs/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch KernelSU-Next/
           cp ../susfs/kernel_patches/50_add_susfs_in_kernel-4.9.patch .
           cp ../susfs/kernel_patches/fs/* fs/
           cp ../susfs/kernel_patches/include/linux/* include/linux/
-
-          (cd KernelSU-Next && patch -p1 --no-backup-if-mismatch < 10_enable_susfs_for_ksu.patch) \
-            || { echo "::error::KSU patch failed"; find . -name '*.rej'; exit 1; }
           patch -p1 --no-backup-if-mismatch < 50_add_susfs_in_kernel-4.9.patch \
             || { echo "::error::Kernel patch failed"; find . -name '*.rej'; exit 1; }
 
@@ -119,21 +155,22 @@ jobs:
             STRIP=llvm-strip
           )
 
-          make "${MAKE_ARGS[@]}" "${{ inputs.defconfig }}"
+          make "${MAKE_ARGS[@]}" "$DEFCONFIG"
 
-          # SUSFS options (SUS_SU off: non-GKI uses manual hooks)
           # Disable 32-bit compat vDSO (needs an ARM32 linker)
-          scripts/config --file out/.config \
-            -e KSU_SUSFS \
-            -e KSU_SUSFS_SUS_MOUNT \
-            -e KSU_SUSFS_SUS_KSTAT \
-            -e KSU_SUSFS_TRY_UMOUNT \
-            -e KSU_SUSFS_SPOOF_UNAME \
-            -e KSU_SUSFS_OPEN_REDIRECT \
-            -d KSU_SUSFS_SUS_SU \
-            -d COMPAT_VDSO
+          scripts/config --file out/.config -d COMPAT_VDSO
+
+          # Enable every SUSFS option this KSU branch defines,
+          # except SUS_SU (kprobe-based) and ENABLE_LOG
+          SYMS=$(grep -oE '^config KSU_SUSFS[A-Z0-9_]*' KernelSU-Next/kernel/Kconfig \
+                 | awk '{print $2}' | grep -vE '^KSU_SUSFS_(SUS_SU|ENABLE_LOG)$' || true)
+          for s in $SYMS; do
+            scripts/config --file out/.config -e "$s"
+          done
+          scripts/config --file out/.config -d KSU_SUSFS_SUS_SU
+
           make "${MAKE_ARGS[@]}" olddefconfig
-          grep -E "KSU_SUSFS|COMPAT_VDSO" out/.config || true
+          grep -E "KSU|SUSFS|COMPAT_VDSO" out/.config || true
 
           DTS_MK=arch/arm64/boot/dts/qcom/Makefile
           for attempt in 1 2 3 4 5 6 7 8; do
@@ -189,3 +226,4 @@ jobs:
         with:
           name: build-log
           path: kernel/build.log
+          
