@@ -8,7 +8,7 @@ on:
         required: true
         default: "https://github.com/gmmxncs/android_kernel_xiaomi_sdm845_rve"
       kernel_branch:
-        description: "Kernel branch (empty = repo default)"
+        description: "Branch (leave empty for the repo's default branch)"
         required: false
         default: "ksu"
       defconfig:
@@ -16,29 +16,22 @@ on:
         required: true
         default: "vendor/xiaomi/beryllium_defconfig"
       ksu_repo:
-        description: "KernelSU-Next repo to swap in (owner/name)"
-        required: false
+        description: "KernelSU-Next repo with SUSFS (owner/name)"
+        required: true
         default: "Rve27/KernelSU-Next"
       ksu_branch:
-        description: "KernelSU-Next branch (empty = keep the kernel's pinned submodule)"
-        required: false
+        description: "KernelSU-Next branch with SUSFS"
+        required: true
         default: "v1.0.9-susfs"
       susfs_ref:
-        description: "susfs4ksu branch/tag for the kernel patch (empty = skip kernel patch)"
-        required: false
+        description: "susfs4ksu branch/tag for the kernel patch"
+        required: true
         default: "kernel-4.9"
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
-    env:
-      KERNEL_REPO: ${{ inputs.kernel_repo }}
-      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
-      DEFCONFIG: ${{ inputs.defconfig }}
-      KSU_REPO: ${{ inputs.ksu_repo }}
-      KSU_BRANCH: ${{ inputs.ksu_branch }}
-      SUSFS_REF: ${{ inputs.susfs_ref }}
 
     steps:
       - name: Free up disk space
@@ -57,76 +50,58 @@ jobs:
 
       - name: Set output name
         run: |
-          NAME=$(basename "$DEFCONFIG" _defconfig)
+          NAME=$(basename "${{ inputs.defconfig }}" _defconfig)
           echo "OUT_NAME=$NAME" >> "$GITHUB_ENV"
 
       - name: Clone kernel source
         run: |
-          if [ -n "$KERNEL_BRANCH" ]; then
-            git clone --depth=1 --recurse-submodules -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
+          if [ -n "${{ inputs.kernel_branch }}" ]; then
+            git clone --depth=1 --recurse-submodules \
+              -b "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" kernel
           else
-            git clone --depth=1 --recurse-submodules "$KERNEL_REPO" kernel
+            git clone --depth=1 --recurse-submodules "${{ inputs.kernel_repo }}" kernel
           fi
           git -C kernel branch --show-current
           git -C kernel submodule status
+          ls kernel/drivers/kernelsu/
 
       - name: Check defconfig exists
         run: |
           cd kernel/arch/arm64/configs
-          if [ ! -f "$DEFCONFIG" ]; then
-            echo "::error::$DEFCONFIG not found. Available defconfigs:"
+          if [ ! -f "${{ inputs.defconfig }}" ]; then
+            echo "::error::${{ inputs.defconfig }} not found. Available defconfigs:"
             ls
             ls vendor 2>/dev/null || true
             ls vendor/xiaomi 2>/dev/null || true
             exit 1
           fi
 
-      - name: Info - dev kernel branches
-        run: |
-          for r in Rve27/android_kernel_xiaomi_sdm845 gmmxncs/android_kernel_xiaomi_sdm845_rve; do
-            echo "== branches of $r"
-            git ls-remote --heads "https://github.com/$r" 2>&1 | sed 's|.*refs/heads/||' || true
-          done
-
-      - name: Set up KernelSU-Next + SUSFS
+      - name: Swap in KernelSU-Next with SUSFS
         run: |
           cd kernel
-          URL="https://github.com/$KSU_REPO"
+          URL="https://github.com/${{ inputs.ksu_repo }}"
+          BR="${{ inputs.ksu_branch }}"
 
-          if [ -n "$KSU_BRANCH" ]; then
-            if ! git ls-remote --exit-code --heads "$URL" "$KSU_BRANCH" >/dev/null; then
-              echo "::error::Branch '$KSU_BRANCH' not found in $KSU_REPO. Available branches:"
-              git ls-remote --heads "$URL" | sed 's|.*refs/heads/||'
-              exit 1
-            fi
-            rm -rf KernelSU-Next drivers/kernelsu
-            git clone --depth=50 -b "$KSU_BRANCH" "$URL" KernelSU-Next
-            ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+          if ! git ls-remote --exit-code --heads "$URL" "$BR" >/dev/null; then
+            echo "::error::Branch '$BR' not found in ${{ inputs.ksu_repo }}. Available branches:"
+            git ls-remote --heads "$URL" | sed 's|.*refs/heads/||'
+            exit 1
           fi
 
-          echo "== KernelSU-Next commit:"
-          git -C KernelSU-Next log -5 --oneline
+          # Full clone (no --depth): KernelSU computes its version from git history
+          rm -rf KernelSU-Next drivers/kernelsu
+          git clone -b "$BR" "$URL" KernelSU-Next
+          ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+
+          git -C KernelSU-Next log -3 --oneline
           ls drivers/kernelsu/
           test -f drivers/kernelsu/Kconfig || { echo "::error::drivers/kernelsu/Kconfig missing"; exit 1; }
-          grep -n kernelsu drivers/Makefile drivers/Kconfig || echo "::warning::no kernelsu entry in drivers/Makefile or Kconfig"
 
           echo "== SUSFS options in this KSU:"
-          grep -E '^config KSU_SUSFS' KernelSU-Next/kernel/Kconfig || true
+          grep -E '^config KSU_SUSFS' KernelSU-Next/kernel/Kconfig \
+            || echo "::warning::No KSU_SUSFS options found in this branch"
 
-          # Add SUSFS to KernelSU-Next only if this version lacks it
-          if ! grep -q "KSU_SUSFS" KernelSU-Next/kernel/Kconfig; then
-            echo "KSU has no SUSFS, applying KSU-side patch"
-            git clone --depth=1 -b "${SUSFS_REF:-kernel-4.9}" https://gitlab.com/simonpunk/susfs4ksu.git ../susfs-ksu
-            cp ../susfs-ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch KernelSU-Next/
-            cd KernelSU-Next
-            patch -p1 --no-backup-if-mismatch < 10_enable_susfs_for_ksu.patch || {
-              echo "::error::KSU patch has rejects. Contents:"
-              for f in $(find . -name '*.rej'); do echo "=== $f"; cat "$f"; done
-              exit 1
-            }
-          fi
-
-      - name: Info - manual hooks in kernel
+      - name: Info - hooks and SUSFS files in kernel
         run: |
           cd kernel
           grep -rn "ksu_handle_" fs/exec.c fs/open.c fs/read_write.c fs/stat.c drivers/input/input.c 2>&1 | head -20 || true
@@ -135,18 +110,16 @@ jobs:
       - name: Apply SUSFS kernel patch
         run: |
           cd kernel
-          if [ -z "$SUSFS_REF" ]; then
-            echo "susfs_ref empty, skipping kernel patch"; exit 0
-          fi
           if [ -f fs/susfs.c ]; then
-            echo "fs/susfs.c already exists, skipping kernel patch"; exit 0
+            echo "fs/susfs.c already exists, skipping kernel patch"
+            exit 0
           fi
-          git clone --depth=1 -b "$SUSFS_REF" https://gitlab.com/simonpunk/susfs4ksu.git ../susfs
+          git clone --depth=1 -b "${{ inputs.susfs_ref }}" https://gitlab.com/simonpunk/susfs4ksu.git ../susfs
           cp ../susfs/kernel_patches/50_add_susfs_in_kernel-4.9.patch .
           cp ../susfs/kernel_patches/fs/* fs/
           cp ../susfs/kernel_patches/include/linux/* include/linux/
           patch -p1 --no-backup-if-mismatch < 50_add_susfs_in_kernel-4.9.patch \
-            || { echo "::error::Kernel patch failed"; find . -name '*.rej'; exit 1; }
+            || { echo "::error::Kernel SUSFS patch failed. Reject files:"; find . -name '*.rej'; exit 1; }
 
       - name: Clone Clang toolchain
         run: git clone --depth=1 https://github.com/kdrag0n/proton-clang clang
@@ -182,9 +155,9 @@ jobs:
             STRIP=llvm-strip
           )
 
-          make "${MAKE_ARGS[@]}" "$DEFCONFIG"
+          make "${MAKE_ARGS[@]}" "${{ inputs.defconfig }}"
 
-          # Disable 32-bit compat vDSO (needs an ARM32 linker)
+          # Disable the 32-bit compat vDSO (needs a working ARM32 linker)
           scripts/config --file out/.config -d COMPAT_VDSO
 
           # Enable every SUSFS option this KSU defines,
