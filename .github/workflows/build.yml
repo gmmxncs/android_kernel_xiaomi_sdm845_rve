@@ -10,7 +10,7 @@ on:
       kernel_branch:
         description: "Branch (leave empty for the repo's default branch)"
         required: false
-        default: ""
+        default: "ksu"
       defconfig:
         description: "Defconfig name (from arch/arm64/configs)"
         required: true
@@ -39,23 +39,14 @@ jobs:
       - name: Clone kernel source
         run: |
           if [ -n "${{ inputs.kernel_branch }}" ]; then
-            git clone --depth=1 -b "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" kernel
+            git clone --depth=1 --recurse-submodules \
+              -b "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" kernel
           else
-            git clone --depth=1 "${{ inputs.kernel_repo }}" kernel
+            git clone --depth=1 --recurse-submodules "${{ inputs.kernel_repo }}" kernel
           fi
           git -C kernel branch --show-current
-
-      - name: Set up KernelSU-Next
-        run: |
-          cd kernel
-          if [ ! -f drivers/kernelsu/Kconfig ]; then
-            echo "drivers/kernelsu is empty, fetching KernelSU-Next"
-            rm -rf drivers/kernelsu
-            git clone https://github.com/gmmxncs/KernelSU-Next KernelSU-Next
-            ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
-          fi
-          ls -la drivers/kernelsu
-          ls drivers/kernelsu/
+          git -C kernel submodule status
+          ls kernel/drivers/kernelsu/
 
       - name: Check defconfig exists
         run: |
@@ -83,6 +74,7 @@ jobs:
       - name: Build kernel
         working-directory: kernel
         run: |
+          set -o pipefail
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           export CCACHE_DIR=$HOME/.ccache
           ccache -M 5G
@@ -102,7 +94,11 @@ jobs:
           )
 
           make "${MAKE_ARGS[@]}" "${{ inputs.defconfig }}"
-          make -j"$(nproc)" "${MAKE_ARGS[@]}" 2>&1 | tee build.log
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" 2>&1 | tee build.log || {
+            echo "::error::Kernel build failed. Last error lines:"
+            grep -nE "error:|Error [0-9]|\*\*\*" build.log | tail -n 30
+            exit 1
+          }
 
       - name: Package with AnyKernel3
         run: |
