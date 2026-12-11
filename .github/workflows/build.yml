@@ -323,11 +323,13 @@ jobs:
             fi
 
             BAD=$(grep -E 'Makefile\.lib.*\.dtb\] Error' build.log \
-                  | grep -oE '[A-Za-z0-9_.+-]+\.dtb' | sort -u)
+                  | grep -oE '[A-Za-z0-9_.+-]+\.dtb' | sort -u || true)
 
             if [ -z "$BAD" ]; then
-              echo "::error::Failure is not a DTB problem. Error context:"
-              grep -n -i -m1 -B15 "\*\*\*" build.log
+              echo "::error::Build failed (not a DTB problem). Compiler/linker errors:"
+              grep -n -E "error:|undefined reference|undefined symbol|multiple definition|fatal error" build.log | head -n 40 | tee build-errors.txt || true
+              echo "---- 25 lines before the first failing target:"
+              grep -n -m1 -B25 -E "\*\*\* \[" build.log | tee -a build-errors.txt || true
               exit 1
             fi
 
@@ -369,5 +371,6 @@ jobs:
           name: build-log
           path: |
             kernel/build.log
+            kernel/build-errors.txt
             susfs-rejects.txt
           if-no-files-found: ignore
