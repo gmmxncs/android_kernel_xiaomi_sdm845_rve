@@ -481,7 +481,7 @@ CPU_COST_1: core-cost1 {
 	};
 
 	chosen {
-		bootargs = "rcupdate.rcu_expedited=1 cgroup.memory=nokmem,nosocket";
+		bootargs = "quiet rcupdate.rcu_expedited=1 cgroup.memory=nokmem,nosocket noirqdebug loop.max_part=7 irqaffinity=0-1 rcu_nocbs=4-7 cpufreq.default_governor=schedutil";
 	};
 
 	soc: soc { };
