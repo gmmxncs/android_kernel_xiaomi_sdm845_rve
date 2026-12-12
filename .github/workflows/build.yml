@@ -100,6 +100,49 @@ jobs:
           grep -E '^config KSU_SUSFS' KernelSU-Next/kernel/Kconfig \
             || echo "::warning::No KSU_SUSFS options found in this branch"
 
+      - name: KernelSU-Next compat fixes for 4.9
+        run: |
+          cd kernel
+          python3 - << 'PYEOF'
+          import glob, os, re, sys
+
+          OBJSEC = "security/selinux/include/objsec.h"
+          hdr = open(OBJSEC).read() if os.path.exists(OBJSEC) else ""
+          if re.search(r"\bselinux_inode\s*\(", hdr):
+              print("objsec.h already provides selinux_inode(), nothing to do")
+              sys.exit(0)
+
+          MACRO = [
+              "#ifndef selinux_inode",
+              "#define selinux_inode(inode) ((struct inode_security_struct *)((inode)->i_security))",
+              "#endif",
+          ]
+
+          changed = 0
+          for path in sorted(glob.glob("KernelSU-Next/kernel/**/*.c", recursive=True)):
+              lines = open(path).read().split("\n")
+              if any("define selinux_inode" in l for l in lines):
+                  continue
+              use = None
+              for i, l in enumerate(lines):
+                  if re.search(r"\bselinux_inode\s*\(", l):
+                      use = i
+                      break
+              if use is None:
+                  continue
+              # walk up to the first column-0 identifier line = start of the enclosing function
+              j = use
+              while j > 0 and not re.match(r"[A-Za-z_]", lines[j]):
+                  j -= 1
+              lines[j:j] = MACRO
+              open(path, "w").write("\n".join(lines))
+              print("selinux_inode compat macro added in %s (before line %d: %s)" % (path, j + 1, lines[j + len(MACRO)].strip()))
+              changed += 1
+
+          if not changed:
+              print("no KernelSU-Next file uses selinux_inode(), nothing to do")
+          PYEOF
+
       - name: Apply SUSFS kernel patch
         run: |
           cd kernel
