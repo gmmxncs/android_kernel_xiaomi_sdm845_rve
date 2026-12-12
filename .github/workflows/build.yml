@@ -27,6 +27,10 @@ on:
         description: "susfs4ksu branch/tag for the kernel patch"
         required: true
         default: "kernel-4.9"
+      dts_tweaks:
+        description: "DTS tweaks: all | none | name1,name2 | all,-name (see dts_tune step)"
+        required: false
+        default: "all"
 
 jobs:
   build:
@@ -75,6 +79,111 @@ jobs:
             ls vendor/xiaomi 2>/dev/null || true
             exit 1
           fi
+
+      - name: Tune DTS
+        if: ${{ inputs.dts_tweaks != 'none' }}
+        env:
+          DTS_TWEAKS: ${{ inputs.dts_tweaks }}
+        run: |
+          cd kernel
+          python3 - << 'PYEOF'
+          import os, re, sys
+
+          DTS = "arch/arm64/boot/dts/qcom/"
+
+          # ------------------------------------------------------------------ helpers
+          def read(p):
+              return open(DTS + p).read()
+
+          def write(p, s):
+              open(DTS + p, "w").write(s)
+
+          def fail(msg):
+              print("::error::dts-tune: " + msg)
+              sys.exit(1)
+
+          def replace_once(path, old, new):
+              """Swap one exact piece of text. Fails if it is missing or appears more than once."""
+              s = read(path)
+              n = s.count(old)
+              if n != 1:
+                  fail("%s: anchor found %d times (expected 1): %r" % (path, n, old))
+              write(path, s.replace(old, new))
+              print("  %s: %s -> %s" % (path, old.strip(), new.strip()))
+
+          def set_table(path, node_re, must_contain, rows):
+              """Rewrite qcom,core-dev-table inside ONE node. Refuses if the old table is not what we expect."""
+              s = read(path)
+              m = list(re.finditer(node_re, s))
+              if len(m) != 1:
+                  fail("%s: node %r matched %d times" % (path, node_re, len(m)))
+              start = m[0].end()
+              ends = [i for i in (s.find("\n\t};", start), s.find("\n};", start)) if i != -1]
+              body = s[start:min(ends)]
+              t = re.search(r"qcom,core-dev-table\s*=.*?;", body, re.S)
+              if not t:
+                  fail("%s: no core-dev-table in %r" % (path, node_re))
+              if must_contain not in t.group(0):
+                  fail("%s: table of %r changed upstream, refusing to overwrite" % (path, node_re))
+              ind = re.search(r"\n(\t+)qcom,core-dev-table", body).group(1)
+              new = "qcom,core-dev-table =\n" + ",\n".join(ind + "\t" + r for r in rows) + ";"
+              body = body[:t.start()] + new + body[t.end():]
+              write(path, s[:start] + body + s[min(ends):])
+              print("  %s: table of %s now has %d rows" % (path, node_re, len(rows)))
+
+          mb = lambda f, m: "< %7d MHZ_TO_MBPS(%4d, 4) >" % (f, m)
+
+          # ------------------------------------------------------------------ tweak registry
+          TWEAKS = {}
+
+          def tweak(fn):
+              """Put @tweak above a function to register it. Delete the function to remove the tweak."""
+              TWEAKS[fn.__name__] = fn
+              return fn
+
+          # ------------------------------------------------------------------ YOUR TWEAKS
+          @tweak
+          def gpu_idle_timeout():
+              """EFFICIENCY: GPU drops to its low-power state sooner (80ms -> 58ms)."""
+              replace_once("sdm845-gpu.dtsi", "qcom,idle-timeout = <80>;", "qcom,idle-timeout = <58>;")
+
+          @tweak
+          def memlat_big():
+              """PERFORMANCE: big cluster asks for higher DDR bandwidth earlier at the top end."""
+              set_table("sdm845.dtsi", r"devfreq_memlat_4: qcom,cpu4-memlat-mon \{", "MHZ_TO_MBPS(1804, 4)", [
+                  mb(300000, 200), mb(499200, 451), mb(806400, 547), mb(1036800, 768),
+                  mb(1190400, 1017), mb(1344000, 1296), mb(1497600, 1555), mb(1651200, 1804)])
+
+          @tweak
+          def memlat_little():
+              """PERFORMANCE: little cluster DDR votes one step earlier, new top step at max freq."""
+              set_table("sdm845.dtsi", r"devfreq_memlat_0: qcom,cpu0-memlat-mon \{", "MHZ_TO_MBPS(1017, 4)", [
+                  mb(300000, 200), mb(748800, 451), mb(979200, 547), mb(1209600, 768),
+                  mb(1420800, 1017), mb(1766400, 1296)])
+
+          @tweak
+          def l3_big():
+              """PERFORMANCE: big cluster L3 clock steps up earlier (top four steps)."""
+              set_table("sdm845-v2.dtsi", r"&devfreq_l3lat_4 \{", "2745600 1593600000", [
+                  "<  300000  300000000 >", "<  825600  576000000 >", "< 1132800  748800000 >",
+                  "< 1363200  940800000 >", "< 1574400 1209600000 >", "< 1824000 1305600000 >",
+                  "< 2150400 1401600000 >", "< 2457600 1593600000 >"])
+
+          # ------------------------------------------------------------------ runner (do not edit)
+          # DTS_TWEAKS: "all" (default) | "none" | "a,b" (only these) | "all,-b" (all except b)
+          spec = [x.strip() for x in os.environ.get("DTS_TWEAKS", "all").replace(" ", ",").split(",") if x.strip()]
+          skip = {x[1:] for x in spec if x.startswith("-")}
+          pick = [x for x in spec if not x.startswith("-")] or ["all"]
+          unknown = (set(pick) | skip) - set(TWEAKS) - {"all", "none"}
+          if unknown:
+              fail("unknown tweak(s): %s. Available: %s" % (", ".join(sorted(unknown)), ", ".join(TWEAKS)))
+          names = [] if "none" in pick else [n for n in TWEAKS if ("all" in pick or n in pick) and n not in skip]
+          print("dts-tune: running %d of %d tweaks: %s" % (len(names), len(TWEAKS), ", ".join(names) or "-"))
+          for n in names:
+              print("[%s] %s" % (n, (TWEAKS[n].__doc__ or "").strip()))
+              TWEAKS[n]()
+          PYEOF
+          git diff --stat -- arch/arm64/boot/dts
 
       - name: Swap in KernelSU-Next with SUSFS
         run: |
