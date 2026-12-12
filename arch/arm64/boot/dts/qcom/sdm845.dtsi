@@ -3555,7 +3555,7 @@ CPU_COST_1: core-cost1 {
 			wake-capable-sensor;
 			trips {
 				gpu_trip0: gpu-trip0 {
-					temperature = <95000>;
+					temperature = <125000>;
 					hysteresis = <0>;
 					type = "passive";
 				};
@@ -3576,7 +3576,7 @@ CPU_COST_1: core-cost1 {
 			wake-capable-sensor;
 			trips {
 				silver-trip {
-					temperature = <120000>;
+					temperature = <125000>;
 					hysteresis = <0>;
 					type = "passive";
 				};
@@ -3590,7 +3590,7 @@ CPU_COST_1: core-cost1 {
 			wake-capable-sensor;
 			trips {
 				gold-trip {
-					temperature = <120000>;
+					temperature = <125000>;
 					hysteresis = <0>;
 					type = "passive";
 				};
@@ -3605,7 +3605,7 @@ CPU_COST_1: core-cost1 {
 			thermal-governor = "step_wise";
 			trips {
 				pop_trip: pop-trip {
-					temperature = <95000>;
+					temperature = <125000>;
 					hysteresis = <0>;
 					type = "passive";
 				};
@@ -3831,7 +3831,7 @@ CPU_COST_1: core-cost1 {
 
 			trips {
 				active-config {
-					temperature = <95000>;
+					temperature = <125000>;
 					hysteresis = <30000>;
 					type = "passive";
 				};
@@ -3847,7 +3847,7 @@ CPU_COST_1: core-cost1 {
 
 			trips {
 				active-config {
-					temperature = <95000>;
+					temperature = <125000>;
 					hysteresis = <30000>;
 					type = "passive";
 				};
@@ -4043,7 +4043,7 @@ CPU_COST_1: core-cost1 {
 		qcom,affinity = <1>;
 		#thermal-sensor-cells = <0>;
 		isens_vref-supply = <&pm8998_l1_ao>;
-		isens-vref-settings = <880000 880000 20000>;
+		isens-vref-settings = <1250000 1250000 20000>;
 	};
 
 	wil6210: qcom,wil6210 {
