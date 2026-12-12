@@ -28,7 +28,7 @@ on:
         required: true
         default: "kernel-4.9"
       dts_tweaks:
-        description: "DTS tweaks: all | none | name1,name2 | all,-name (see dts_tune step)"
+        description: "DTS tweaks: all | none | a,b | all,-a | all,+optin  (names are the @tweak functions)"
         required: false
         default: "all"
 
@@ -102,6 +102,18 @@ jobs:
               print("::error::dts-tune: " + msg)
               sys.exit(1)
 
+          def node_span(s, node_re, path):
+              """(start, end) of the body of ONE node: from its '{' to its own closing '};'."""
+              m = list(re.finditer(node_re, s))
+              if len(m) != 1:
+                  fail("%s: node %r matched %d times (expected 1)" % (path, node_re, len(m)))
+              line_start = s.rfind("\n", 0, m[0].start()) + 1
+              indent = re.match(r"\t*", s[line_start:]).group(0)
+              end = s.find("\n" + indent + "};", m[0].end())
+              if end == -1:
+                  fail("%s: no closing brace for %r" % (path, node_re))
+              return m[0].end(), end
+
           def replace_once(path, old, new):
               """Swap one exact piece of text. Fails if it is missing or appears more than once."""
               s = read(path)
@@ -111,15 +123,24 @@ jobs:
               write(path, s.replace(old, new))
               print("  %s: %s -> %s" % (path, old.strip(), new.strip()))
 
+          def set_props(path, node_re, props):
+              """props = {"qcom,bus-min": ("10", "11")}  checks the OLD value, then writes the NEW one."""
+              s = read(path)
+              a, b = node_span(s, node_re, path)
+              body = s[a:b]
+              for prop, (old, new) in props.items():
+                  pat = r"(%s\s*=\s*)<%s>;" % (re.escape(prop), re.escape(old))
+                  if len(re.findall(pat, body)) != 1:
+                      fail("%s %s: %s is not <%s> (changed upstream?)" % (path, node_re, prop, old))
+                  body = re.sub(pat, lambda m: "%s<%s>;" % (m.group(1), new), body)
+                  print("  %s %s: %s <%s> -> <%s>" % (path, node_re.strip(" \\{"), prop, old, new))
+              write(path, s[:a] + body + s[b:])
+
           def set_table(path, node_re, must_contain, rows):
               """Rewrite qcom,core-dev-table inside ONE node. Refuses if the old table is not what we expect."""
               s = read(path)
-              m = list(re.finditer(node_re, s))
-              if len(m) != 1:
-                  fail("%s: node %r matched %d times" % (path, node_re, len(m)))
-              start = m[0].end()
-              ends = [i for i in (s.find("\n\t};", start), s.find("\n};", start)) if i != -1]
-              body = s[start:min(ends)]
+              a, b = node_span(s, node_re, path)
+              body = s[a:b]
               t = re.search(r"qcom,core-dev-table\s*=.*?;", body, re.S)
               if not t:
                   fail("%s: no core-dev-table in %r" % (path, node_re))
@@ -127,19 +148,27 @@ jobs:
                   fail("%s: table of %r changed upstream, refusing to overwrite" % (path, node_re))
               ind = re.search(r"\n(\t+)qcom,core-dev-table", body).group(1)
               new = "qcom,core-dev-table =\n" + ",\n".join(ind + "\t" + r for r in rows) + ";"
-              body = body[:t.start()] + new + body[t.end():]
-              write(path, s[:start] + body + s[min(ends):])
-              print("  %s: table of %s now has %d rows" % (path, node_re, len(rows)))
+              write(path, s[:a] + body[:t.start()] + new + body[t.end():] + s[b:])
+              print("  %s: table of %s now has %d rows" % (path, node_re.strip(" \\{"), len(rows)))
 
           mb = lambda f, m: "< %7d MHZ_TO_MBPS(%4d, 4) >" % (f, m)
+          l3 = lambda f, hz: "< %7d %10d >" % (f, hz)
 
           # ------------------------------------------------------------------ tweak registry
-          TWEAKS = {}
+          # How the tables work: a row "<cpu_kHz  vote>" means "up to this CPU frequency, use this vote".
+          #   * raising the FIRST row's frequency  = the lowest (cheapest) vote is held longer  -> efficiency
+          #   * lowering the LAST rows' frequencies = the highest votes are reached earlier      -> performance
+          # The last row is the cap: CPU frequencies above it keep that vote, so the top is never lower than stock.
+          TWEAKS, EXTRA = {}, set()
 
-          def tweak(fn):
-              """Put @tweak above a function to register it. Delete the function to remove the tweak."""
-              TWEAKS[fn.__name__] = fn
-              return fn
+          def tweak(fn=None, default=True):
+              """@tweak = runs with 'all'.  @tweak(default=False) = only runs when you name it."""
+              def reg(f):
+                  TWEAKS[f.__name__] = f
+                  if not default:
+                      EXTRA.add(f.__name__)
+                  return f
+              return reg(fn) if fn else reg
 
           # ------------------------------------------------------------------ YOUR TWEAKS
           @tweak
@@ -148,36 +177,67 @@ jobs:
               replace_once("sdm845-gpu.dtsi", "qcom,idle-timeout = <80>;", "qcom,idle-timeout = <58>;")
 
           @tweak
+          def gpu_bus_floor():
+              """EFFICIENCY: the two lowest GPU levels may vote for one DDR step less (bus-max)."""
+              set_props("sdm845-v2.dtsi", r"qcom,gpu-pwrlevel@5 \{", {"qcom,bus-max": ("7", "6")})
+              set_props("sdm845-v2.dtsi", r"qcom,gpu-pwrlevel@6 \{", {"qcom,bus-max": ("5", "4")})
+
+          @tweak
+          def gpu_bus_ceiling():
+              """PERFORMANCE: the 675 and 596 MHz GPU levels get a higher guaranteed DDR vote (bus-min)."""
+              set_props("sdm845-v2.dtsi", r"qcom,gpu-pwrlevel@1 \{", {"qcom,bus-min": ("10", "11")})
+              set_props("sdm845-v2.dtsi", r"qcom,gpu-pwrlevel@2 \{", {"qcom,bus-min": ("9", "10")})
+
+          @tweak
           def memlat_big():
-              """PERFORMANCE: big cluster asks for higher DDR bandwidth earlier at the top end."""
+              """BIG cluster -> DDR: 200MHz held up to 403MHz CPU, 1296/1555/1804 reached at 1344/1497/1651 MHz."""
               set_table("sdm845.dtsi", r"devfreq_memlat_4: qcom,cpu4-memlat-mon \{", "MHZ_TO_MBPS(1804, 4)", [
-                  mb(300000, 200), mb(499200, 451), mb(806400, 547), mb(1036800, 768),
+                  mb(403200, 200), mb(499200, 451), mb(806400, 547), mb(1036800, 768),
                   mb(1190400, 1017), mb(1344000, 1296), mb(1497600, 1555), mb(1651200, 1804)])
 
           @tweak
           def memlat_little():
-              """PERFORMANCE: little cluster DDR votes one step earlier, new top step at max freq."""
+              """LITTLE cluster -> DDR: 200MHz held up to 403MHz CPU, new 1296 top rung from 1421 MHz."""
               set_table("sdm845.dtsi", r"devfreq_memlat_0: qcom,cpu0-memlat-mon \{", "MHZ_TO_MBPS(1017, 4)", [
-                  mb(300000, 200), mb(748800, 451), mb(979200, 547), mb(1209600, 768),
+                  mb(403200, 200), mb(748800, 451), mb(979200, 547), mb(1209600, 768),
                   mb(1420800, 1017), mb(1766400, 1296)])
 
           @tweak
           def l3_big():
-              """PERFORMANCE: big cluster L3 clock steps up earlier (top four steps)."""
+              """BIG cluster -> L3 clock: 300MHz held up to 403MHz CPU, top four steps reached earlier."""
               set_table("sdm845-v2.dtsi", r"&devfreq_l3lat_4 \{", "2745600 1593600000", [
-                  "<  300000  300000000 >", "<  825600  576000000 >", "< 1132800  748800000 >",
-                  "< 1363200  940800000 >", "< 1574400 1209600000 >", "< 1824000 1305600000 >",
-                  "< 2150400 1401600000 >", "< 2457600 1593600000 >"])
+                  l3(403200, 300000000), l3(825600, 576000000), l3(1132800, 748800000),
+                  l3(1363200, 940800000), l3(1574400, 1209600000), l3(1824000, 1305600000),
+                  l3(2150400, 1401600000), l3(2457600, 1593600000)])
+
+          @tweak
+          def l3_little():
+              """LITTLE cluster -> L3 clock: 300MHz held up to 403MHz CPU, top steps reached earlier."""
+              set_table("sdm845-v2.dtsi", r"&devfreq_l3lat_0 \{", "1766400 1401600000", [
+                  l3(403200, 300000000), l3(480000, 403200000), l3(652800, 480000000),
+                  l3(748800, 576000000), l3(902400, 652800000), l3(979200, 748800000),
+                  l3(1132800, 844800000), l3(1228800, 940800000), l3(1324800, 1132800000),
+                  l3(1420800, 1209600000), l3(1516800, 1305600000), l3(1766400, 1401600000)])
+
+          # ---- opt-in (not part of "all"): name them to run, e.g. "all,+gpu_pm_qos"
+          @tweak(default=False)
+          def gpu_pm_qos():
+              """EFFICIENCY (untested): CPUs may enter deep idle (C3, 461us) while the GPU is busy. 460 -> 1100 us."""
+              replace_once("sdm845-gpu.dtsi", "qcom,pm-qos-active-latency = <460>;", "qcom,pm-qos-active-latency = <1100>;")
 
           # ------------------------------------------------------------------ runner (do not edit)
-          # DTS_TWEAKS: "all" (default) | "none" | "a,b" (only these) | "all,-b" (all except b)
+          # DTS_TWEAKS: "all" (default) | "none" | "a,b" (only these) | "all,-b" (all except b) | "all,+x" (all plus opt-in x)
           spec = [x.strip() for x in os.environ.get("DTS_TWEAKS", "all").replace(" ", ",").split(",") if x.strip()]
           skip = {x[1:] for x in spec if x.startswith("-")}
-          pick = [x for x in spec if not x.startswith("-")] or ["all"]
-          unknown = (set(pick) | skip) - set(TWEAKS) - {"all", "none"}
+          plus = {x[1:] for x in spec if x.startswith("+")}
+          pick = [x for x in spec if x[0] not in "+-"] or ["all"]
+          unknown = (set(pick) | skip | plus) - set(TWEAKS) - {"all", "none"}
           if unknown:
               fail("unknown tweak(s): %s. Available: %s" % (", ".join(sorted(unknown)), ", ".join(TWEAKS)))
-          names = [] if "none" in pick else [n for n in TWEAKS if ("all" in pick or n in pick) and n not in skip]
+          if "none" in pick:
+              names = []
+          else:
+              names = [n for n in TWEAKS if ((("all" in pick) and n not in EXTRA) or n in pick or n in plus) and n not in skip]
           print("dts-tune: running %d of %d tweaks: %s" % (len(names), len(TWEAKS), ", ".join(names) or "-"))
           for n in names:
               print("[%s] %s" % (n, (TWEAKS[n].__doc__ or "").strip()))
