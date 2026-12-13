@@ -19,6 +19,8 @@
 #include <trace/events/power.h>
 #include <linux/irq.h>
 #include <linux/irqdesc.h>
+#include <linux/moduleparam.h>
+#include <linux/string.h>
 
 #include "power.h"
 
@@ -493,6 +495,37 @@ static bool wakeup_source_not_registered(struct wakeup_source *ws)
 }
 
 /*
+ * Wakeup source blocklist: names listed here (separated by ';') are not
+ * allowed to hold the system awake. Edit at runtime through
+ * /sys/module/wakeup/parameters/blocklist (path may differ, see find).
+ * An empty list disables the feature completely.
+ */
+static char wl_blocklist[256];
+module_param_string(blocklist, wl_blocklist, sizeof(wl_blocklist), 0644);
+
+static bool ws_blocked(const char *name)
+{
+	const char *p = wl_blocklist;
+	size_t n;
+
+	if (!name || !wl_blocklist[0])
+		return false;
+
+	n = strlen(name);
+	while (*p) {
+		const char *e = strchr(p, ';');
+		size_t len = e ? (size_t)(e - p) : strlen(p);
+
+		if (len == n && !strncmp(p, name, n))
+			return true;
+		if (!e)
+			break;
+		p = e + 1;
+	}
+	return false;
+}
+
+/*
  * The functions below use the observation that each wakeup event starts a
  * period in which the system should not be suspended.  The moment this period
  * will end depends on how the wakeup event is going to be processed after being
@@ -534,6 +567,10 @@ static void wakeup_source_activate(struct wakeup_source *ws)
 
 	if (WARN_ONCE(wakeup_source_not_registered(ws),
 			"unregistered wakeup source\n"))
+		return;
+
+	/* Blocked by the runtime blocklist: never mark it active */
+	if (ws_blocked(ws->name))
 		return;
 
 	/*
